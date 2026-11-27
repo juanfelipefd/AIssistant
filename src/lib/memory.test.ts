@@ -17,11 +17,7 @@ import {
   SessionNotActiveError,
 } from "@/lib/memory";
 import { createRoadmapItem, updateRoadmapItem } from "@/lib/roadmap";
-import {
-  inRolledBackTransaction,
-  insertTestTrack,
-  setAsideActiveSessions,
-} from "@/lib/test-db";
+import { inRolledBackTransaction, insertTestTrack } from "@/lib/test-db";
 
 // ---------------------------------------------------------------------------
 // A realistic corpus: two tracks with overlapping vocabulary ("limits",
@@ -396,7 +392,6 @@ const summary = {
 test("saveSessionSummary writes the handoff and closes the session", async () => {
   await inRolledBackTransaction(async (tx) => {
     const track = await insertTestTrack(tx, "__test__ summary close");
-    await setAsideActiveSessions(tx);
     const session = await insertSession(tx, { trackId: track.id, startedAt: "2026-11-25T10:00:00Z", status: "active" });
 
     const closed = await saveSessionSummary(tx, { sessionId: session.id, ...summary });
@@ -560,7 +555,6 @@ test("budget counts only this track's sessions started inside this week", async 
 test("an active session's unrecorded minutes don't break the budget", async () => {
   await inRolledBackTransaction(async (tx) => {
     const track = await insertTestTrack(tx, "__test__ budget active");
-    await setAsideActiveSessions(tx);
     await insertSession(tx, { trackId: track.id, startedAt: "2026-11-25T10:00:00Z", status: "active" });
     const ctx = await getTrackContext(tx, { trackId: track.id, now: NOW });
     assert.equal(ctx?.budget.actual_minutes, 0);

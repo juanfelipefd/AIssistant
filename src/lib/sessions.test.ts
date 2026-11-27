@@ -18,11 +18,7 @@ import {
   TrackArchivedError,
   TrackNotFoundError,
 } from "@/lib/sessions";
-import {
-  inRolledBackTransaction,
-  insertTestTrack,
-  setAsideActiveSessions,
-} from "@/lib/test-db";
+import { inRolledBackTransaction, insertTestTrack } from "@/lib/test-db";
 
 const handoff = {
   done: "Worked through 7.8 problems 1-6",
@@ -63,7 +59,6 @@ async function insertActiveSession(tx: Tx, trackId: string | null, hours: number
 test("the database rejects a kind that disagrees with track_id, both ways", async () => {
   await inRolledBackTransaction(async (tx) => {
     const track = await insertTestTrack(tx, "__test__ kind check");
-    await setAsideActiveSessions(tx);
 
     assert.equal(
       await violatedConstraint(tx, (sp) =>
@@ -86,7 +81,6 @@ test("one active track session and one active Desk chat, never two of either", a
   await inRolledBackTransaction(async (tx) => {
     const a = await insertTestTrack(tx, "__test__ one active a");
     const b = await insertTestTrack(tx, "__test__ one active b");
-    await setAsideActiveSessions(tx);
 
     // Both kinds active at once: allowed.
     await tx.insert(sessions).values([
@@ -123,7 +117,6 @@ test("one active track session and one active Desk chat, never two of either", a
 test("openSession derives the kind from the track", async () => {
   await inRolledBackTransaction(async (tx) => {
     const track = await insertTestTrack(tx, "__test__ open kind");
-    await setAsideActiveSessions(tx);
 
     const onTrack = await openSession(tx, { trackId: track.id });
     assert.equal(onTrack.session.kind, "track");
@@ -141,7 +134,6 @@ test("openSession derives the kind from the track", async () => {
 
 test("openSession rejects an unknown track and an archived one; a paused one opens", async () => {
   await inRolledBackTransaction(async (tx) => {
-    await setAsideActiveSessions(tx);
     await assert.rejects(openSession(tx, { trackId: randomUUID() }), TrackNotFoundError);
 
     const archived = await insertTestTrack(tx, "__test__ open archived", "archived");
@@ -156,7 +148,6 @@ test("openSession refuses a second session of a kind opened under 12 hours ago",
   await inRolledBackTransaction(async (tx) => {
     const a = await insertTestTrack(tx, "__test__ stale 11h a");
     const b = await insertTestTrack(tx, "__test__ stale 11h b");
-    await setAsideActiveSessions(tx);
     const recent = await insertActiveSession(tx, a.id, 11);
 
     await assert.rejects(
@@ -177,7 +168,6 @@ test("openSession auto-abandons a session of the same kind left open over 12 hou
   await inRolledBackTransaction(async (tx) => {
     const a = await insertTestTrack(tx, "__test__ stale 13h a");
     const b = await insertTestTrack(tx, "__test__ stale 13h b");
-    await setAsideActiveSessions(tx);
     const stale = await insertActiveSession(tx, a.id, 13);
     // A stale Desk chat is a different kind: opening a track session leaves it.
     const staleDesk = await insertActiveSession(tx, null, 13);
@@ -205,7 +195,6 @@ test("openSession auto-abandons a session of the same kind left open over 12 hou
 test("closeSession writes the handoff once; closing again raises", async () => {
   await inRolledBackTransaction(async (tx) => {
     const track = await insertTestTrack(tx, "__test__ close twice");
-    await setAsideActiveSessions(tx);
     const { session } = await openSession(tx, { trackId: track.id });
 
     const closed = await closeSession(tx, session.id, handoff, 45);
@@ -228,7 +217,6 @@ test("closeSession writes the handoff once; closing again raises", async () => {
 test("abandonSession ends a session with no handoff and zero minutes, once", async () => {
   await inRolledBackTransaction(async (tx) => {
     const track = await insertTestTrack(tx, "__test__ abandon");
-    await setAsideActiveSessions(tx);
     const { session } = await openSession(tx, { trackId: track.id });
 
     const abandoned = await abandonSession(tx, session.id);
@@ -251,7 +239,6 @@ test("abandonSession ends a session with no handoff and zero minutes, once", asy
 test("getSession returns the session with its messages in order", async () => {
   await inRolledBackTransaction(async (tx) => {
     const track = await insertTestTrack(tx, "__test__ get session");
-    await setAsideActiveSessions(tx);
     const { session } = await openSession(tx, { trackId: track.id });
     // Inserted out of order; the two with equal created_at fall back to id.
     const low = "00000000-0000-4000-8000-000000000001";
@@ -278,7 +265,6 @@ test("getSession returns the session with its messages in order", async () => {
 test("getActiveSession answers per kind", async () => {
   await inRolledBackTransaction(async (tx) => {
     const track = await insertTestTrack(tx, "__test__ active per kind");
-    await setAsideActiveSessions(tx);
     assert.equal(await getActiveSession(tx, "track"), null);
     assert.equal(await getActiveSession(tx, "open"), null);
 

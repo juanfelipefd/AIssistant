@@ -17,6 +17,7 @@
  *
  * Usage:
  *   npm run db:migrate
+ *   npm run db:migrate:test          (the Neon test branch, DATABASE_URL_TEST)
  *   tsx scripts/migrate.ts --folder=./drizzle/some-scratch-folder   (for testing only)
  */
 import { config as loadEnv } from "dotenv";
@@ -27,8 +28,16 @@ import ws from "ws";
 
 loadEnv({ path: ".env.local" });
 
-if (!process.env.DATABASE_URL) {
-  throw new Error("DATABASE_URL is not set. Check .env.local.");
+// --test migrates the Neon test branch (DATABASE_URL_TEST) instead of the
+// real database: `npm run db:migrate:test`.
+const target = process.argv.includes("--test") ? "DATABASE_URL_TEST" : "DATABASE_URL";
+const connectionString = process.env[target];
+
+if (!connectionString) {
+  throw new Error(`${target} is not set. Check .env.local.`);
+}
+if (target === "DATABASE_URL_TEST" && connectionString === process.env.DATABASE_URL) {
+  throw new Error("DATABASE_URL_TEST is identical to DATABASE_URL; refusing to migrate.");
 }
 
 neonConfig.webSocketConstructor = ws;
@@ -43,11 +52,11 @@ function resolveMigrationsFolder(): string {
 
 async function main() {
   const migrationsFolder = resolveMigrationsFolder();
-  const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  const pool = new Pool({ connectionString });
 
   try {
     const db = drizzle(pool);
-    console.log(`Running migrations from "${migrationsFolder}" ...`);
+    console.log(`Running migrations from "${migrationsFolder}" against ${target} ...`);
     await migrate(db, { migrationsFolder });
     console.log("Migrations applied successfully (or already up to date).");
   } finally {
