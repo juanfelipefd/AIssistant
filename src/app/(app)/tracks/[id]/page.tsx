@@ -1,47 +1,72 @@
+import Link from "next/link";
 import { notFound } from "next/navigation";
 import ReactMarkdown from "react-markdown";
 
 import { withDb } from "@/db";
+import { roadmapItemStatus } from "@/db/schema";
 import { listDeadlines } from "@/lib/deadlines";
-import { daysUntil, formatDaysUntil, formatMinutes, WEIGHT_LABELS } from "@/lib/format";
+import { daysUntil, formatMinutes, WEIGHT_LABELS } from "@/lib/format";
 import { listRoadmapItems } from "@/lib/roadmap";
 import { getTrack, trackIdSchema } from "@/lib/tracks";
+
+import { Deadlines } from "./deadlines";
+import { AddRelevanceForm } from "./relevance-form";
+import { Roadmap } from "./roadmap";
 
 export const dynamic = "force-dynamic";
 
 const muted = "text-sm text-zinc-600 dark:text-zinc-400";
 const card = "rounded-md border border-zinc-200 p-4 dark:border-zinc-800";
+const link = "text-sm text-zinc-600 underline underline-offset-4 dark:text-zinc-400";
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
+function Section({
+  title,
+  action,
+  children,
+}: {
+  title: string;
+  action?: React.ReactNode;
+  children: React.ReactNode;
+}) {
   return (
     <section className="flex flex-col gap-2">
-      <h2 className="text-sm font-semibold uppercase tracking-wide text-zinc-600 dark:text-zinc-400">
-        {title}
-      </h2>
+      <div className="flex items-baseline justify-between gap-4">
+        <h2 className="text-sm font-semibold uppercase tracking-wide text-zinc-600 dark:text-zinc-400">
+          {title}
+        </h2>
+        {action}
+      </div>
       {children}
     </section>
   );
 }
 
-export default async function TrackPage({ params }: PageProps<"/tracks/[id]">) {
+export default async function TrackPage({ params, searchParams }: PageProps<"/tracks/[id]">) {
   const id = trackIdSchema.safeParse((await params).id);
   if (!id.success) notFound();
+  const includeSkipped = (await searchParams).include_skipped === "true";
 
   const [track, deadlines, roadmap] = await withDb((db) =>
     Promise.all([
       getTrack(db, id.data),
       listDeadlines(db, id.data),
-      listRoadmapItems(db, id.data),
+      listRoadmapItems(db, id.data, { includeSkipped }),
     ]),
   );
   if (!track || !deadlines || !roadmap) notFound();
 
   const current = track.current_relevance;
+  const trackUrl = `/tracks/${track.id}`;
 
   return (
     <div className="flex flex-col gap-6">
       <header className="flex flex-col gap-1">
-        <h1 className="text-2xl font-semibold">{track.name}</h1>
+        <div className="flex items-baseline justify-between gap-4">
+          <h1 className="text-2xl font-semibold">{track.name}</h1>
+          <Link href={`${trackUrl}/edit`} className={link}>
+            Edit
+          </Link>
+        </div>
         <p className={muted}>
           <span className="capitalize">{track.kind}</span> ·{" "}
           {formatMinutes(track.weekly_minutes_target)} / week · {track.status}
@@ -62,6 +87,10 @@ export default async function TrackPage({ params }: PageProps<"/tracks/[id]">) {
         ) : (
           <p className={muted}>No relevance in effect yet (only future-dated rows).</p>
         )}
+        <AddRelevanceForm
+          trackId={track.id}
+          current={current ? { weight: current.weight, effective_from: current.effective_from } : null}
+        />
       </Section>
 
       <Section title="Charter">
@@ -70,55 +99,38 @@ export default async function TrackPage({ params }: PageProps<"/tracks/[id]">) {
             <ReactMarkdown>{track.charter}</ReactMarkdown>
           </div>
         ) : (
-          <p className={muted}>No charter written yet.</p>
+          <p className={muted}>
+            No charter written yet. <Link href={`${trackUrl}/edit`} className="underline underline-offset-4">Write one</Link>.
+          </p>
         )}
       </Section>
 
       <Section title="Deadlines">
-        {deadlines.length === 0 ? (
-          <p className={muted}>None.</p>
-        ) : (
-          <ul className="flex flex-col gap-2">
-            {deadlines.map((deadline) => (
-              <li key={deadline.id} className={card}>
-                <p className="flex flex-wrap items-baseline justify-between gap-x-3">
-                  <span className="font-medium">{deadline.label}</span>
-                  <span className={`${muted} tabular-nums`}>
-                    {deadline.due_date} · {formatDaysUntil(daysUntil(deadline.due_date))}
-                  </span>
-                </p>
-                {deadline.notes && <p className={`${muted} mt-1`}>{deadline.notes}</p>}
-              </li>
-            ))}
-          </ul>
-        )}
+        <Deadlines trackId={track.id} deadlines={deadlines} />
       </Section>
 
-      <Section title="Roadmap">
-        {roadmap.length === 0 ? (
-          <p className={muted}>
-            {track.kind === "habit" ? "None — normal for a habit." : "No items yet."}
-          </p>
-        ) : (
-          <ol className="flex flex-col gap-2">
-            {roadmap.map((item) => (
-              <li key={item.id} className={card}>
-                <p className="flex flex-wrap items-baseline justify-between gap-x-3">
-                  <span className={item.status === "done" ? "line-through opacity-60" : "font-medium"}>
-                    {item.title}
-                  </span>
-                  <span className={`${muted} tabular-nums`}>
-                    {formatMinutes(item.estimated_minutes)} · {item.status.replace("_", " ")}
-                  </span>
-                </p>
-                {item.description && <p className={`${muted} mt-1`}>{item.description}</p>}
-              </li>
-            ))}
-          </ol>
-        )}
+      <Section
+        title="Roadmap"
+        action={
+          <Link
+            href={includeSkipped ? trackUrl : `${trackUrl}?include_skipped=true`}
+            className={link}
+            scroll={false}
+          >
+            {includeSkipped ? "Hide skipped" : "Show skipped"}
+          </Link>
+        }
+      >
+        <Roadmap
+          trackId={track.id}
+          items={roadmap}
+          statuses={[...roadmapItemStatus.enumValues]}
+          emptyText={track.kind === "habit" ? "None — normal for a habit." : "No items yet."}
+        />
       </Section>
 
       <Section title="Relevance history — newest first">
+        <p className={muted}>Every judgement ever made for this track. Entries are never edited or removed.</p>
         <ol className="flex flex-col gap-2">
           {track.relevance_history.map((row) => (
             <li key={row.id} className={card}>

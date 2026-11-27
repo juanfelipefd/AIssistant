@@ -3,28 +3,14 @@
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 
+import { FieldError, inputClass, sendJson, type Issue } from "@/app/(app)/_components/form";
 import { formatMinutes, WEIGHT_LABELS } from "@/lib/format";
-
-type Issue = { path: string; message: string };
 
 const KIND_HINTS: Record<string, string> = {
   study: "A course, a technology, a roadmap",
   project: "Personal software, a business",
   habit: "Recurring, no roadmap — e.g. gym",
 };
-
-const inputClass =
-  "w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-base text-black outline-none focus:border-zinc-500 dark:border-zinc-700 dark:bg-black dark:text-white dark:focus:border-zinc-400";
-
-function FieldError({ issues, path }: { issues: Issue[]; path: string }) {
-  const messages = issues.filter((issue) => issue.path === path);
-  if (messages.length === 0) return null;
-  return (
-    <p className="text-sm text-red-600 dark:text-red-400">
-      {messages.map((m) => m.message).join("; ")}
-    </p>
-  );
-}
 
 export function TrackForm({ kinds }: { kinds: string[] }) {
   const router = useRouter();
@@ -46,32 +32,20 @@ export function TrackForm({ kinds }: { kinds: string[] }) {
     setIssues([]);
     setError(null);
     setSubmitting(true);
-    try {
-      const response = await fetch("/api/tracks", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name,
-          kind,
-          charter,
-          weekly_minutes_target: minutesNumber,
-          relevance: { weight, rationale },
-        }),
-      });
-      const body = await response.json();
-      if (response.status === 201) {
-        router.push(`/tracks/${body.id}`);
-        router.refresh();
-        return;
-      }
-      if (response.status === 400 && Array.isArray(body.issues)) {
-        setIssues(body.issues);
-      } else {
-        setError(body.error ?? `Something went wrong (${response.status}).`);
-      }
-    } catch {
-      setError("Couldn't reach the server. Try again.");
+    const result = await sendJson("/api/tracks", "POST", {
+      name,
+      kind,
+      charter,
+      weekly_minutes_target: minutesNumber,
+      relevance: { weight, rationale },
+    });
+    if (result.ok) {
+      router.push(`/tracks/${(result.data as { id: string }).id}`);
+      router.refresh();
+      return;
     }
+    setIssues(result.issues);
+    setError(result.error);
     setSubmitting(false);
   }
 
