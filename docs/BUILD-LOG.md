@@ -23,7 +23,20 @@ Before the first model call on the deployed app, Vercel needs
 API and UI for tracks, append-only relevance, deadlines and roadmap items,
 all by hand. Conversational track creation moved to Phase 3.
 
-**Next: Phase 2 — memory layer.**
+**Phase 2 — Memory layer: in progress.** Session 1 done: `saveMemory` and
+`searchMemory`, bilingual full-text search, the memory side of the Desk
+schema. Next: `getTrackContext` and `saveSessionSummary`.
+
+> **⚠ Phase 3 must read this — full-text search requires EVERY word.**
+> `searchMemory` uses `websearch_to_tsquery`, which ANDs the query's words.
+> A memory matches only if one stemmer (English or Spanish) matches *all*
+> of them in its column. Single-word and same-language queries are fine; a
+> multi-word mixed-language query (*"integrales limits"*) can miss a memory
+> that plainly contains both ideas, because each column stems one of the
+> words wrong. **Mitigation when the search tool is built:** instruct the
+> model to issue single-concept queries, not multi-word mixed-language
+> ones. Add an OR fallback only if real failures show up — not
+> pre-emptively.
 
 ---
 
@@ -331,6 +344,53 @@ toggle so a skipped item can be restored.
   brings it back. Verification rows (`__verify__*` only) removed afterwards;
   the real tracks were untouched.
 
+### Phase 2, session 1 — memory primitives (no UI, no model calls)
+
+- **Migration `0004_memories_desk_nullable_bilingual_search`** (applied):
+  - Memory side of the Desk pulled forward: `memories.track_id` and
+    `memories.topic_key` nullable, plus
+    `CHECK ((track_id IS NULL) = (topic_key IS NULL))`
+    (`memories_track_and_topic_key_together`). **Desk memories carry no topic
+    key** — not a shared key namespace. An unfiled idea has no thread yet; a
+    global key space would need reconciling at filing time. The composite FK
+    is MATCH SIMPLE (unchecked when a column is null), so the CHECK is what
+    keeps an unchecked free-text key from ever existing. `topic_keys` is
+    unchanged and stays track-scoped.
+  - `search_vector` (`'english'` only) replaced by `search_vector_en` and
+    `search_vector_es`, each with its own GIN index. Memories are Spanish
+    mixed with English technical terms, often inside one memory, and no
+    single config stems both: under `'english'`, *integrales* → `integral`
+    but *integral* → `integr`, so they never matched. Done while the table
+    was empty — recreating a generated column over a year of memories is a
+    different conversation. Hand-written SQL at the end of the generated
+    migration (generated columns aren't in the Drizzle schema).
+- **`src/lib/memory.ts`** — the only module touching `memories` and
+  `topic_keys` (now an explicit WORKING-RULES rule; `roadmap.ts` and the test
+  helper go through it).
+  - `saveMemory`: one transaction (a savepoint when called inside one) —
+    upsert the registry row (`ON CONFLICT … SET last_used_at = now()`), then
+    insert. `where` → `location`. Rejects a track without a key, or a key
+    without a track, before touching the database.
+  - `searchMemory`: track-scoped (`trackId: null` searches the Desk). Two
+    channels — full-text (`websearch_to_tsquery` stemmed both ways, matched
+    against either column, ranked by the higher `ts_rank`) and most recent.
+    **Merged by alternating one from each** (text first), deduped (a memory
+    in both gets `channels: ["text", "recent"]`), capped at `limit`. No
+    blended score; each result carries its `channels` and raw `rank` (null
+    when only recency found it).
+  - `mode`: `"blend"` (default, the above) or `"text"` (full-text only, no
+    recency query at all). Two call sites, two needs: `getTrackContext` at
+    session open uses the blend — recency gives continuity ("where were
+    we"), text gives relevance. Phase 3's mid-session search tool uses
+    `"text"` — the model asked a question, so recent-but-unrelated memories
+    would only waste context and dilute the answer.
+  - Full-text is AND-semantics — see the ⚠ note under Status.
+- **Tests** (`memory.test.ts`, 15): 25-memory corpus across two tracks plus
+  two Desk memories, overlapping vocabulary, Spanish and English. Seeded
+  once; the search assertions run as subtests (seeding is ~75 round trips).
+  Mutation-checked: dropping the Spanish column, the transaction, or the
+  track filter each fails exactly its test.
+
 ---
 
 ## Pending schema changes
@@ -338,13 +398,12 @@ toggle so a skipped item can be restored.
 Decided, not yet migrated. Migrate when the slice that needs it is built.
 
 - **The Desk — open, track-less conversations** (SPEC §6, build in Phase 3
-  with session chat):
+  with session chat). The memory side is done (Phase 2, session 1); the
+  sessions side is pending:
   - `sessions.track_id` → nullable
   - new `sessions.kind` enum: `'track' | 'open'`
-  - `memories.track_id` → nullable
   - `sessions_one_active_idx` (one active session) scoped to
     `kind = 'track'` only, so an open chat never blocks real work
-  - Migration pending.
 
 ---
 
@@ -361,7 +420,7 @@ Not in `SPEC.md`; discovered while building. Follow them.
 | **API shape** | Input validated with zod (`strictObject` — unknown keys are a 400); errors are `{ error, issues: [{ path, message }] }` | Strict schemas are what make "PATCH cannot touch relevance" enforceable, not just a convention. Helpers: `readJson()` / `validate()` in `src/lib/http.ts`. |
 | **Lists exclude soft-deleted rows by default** | `GET /api/tracks` omits archived tracks (`?include_archived=true` opts in); `GET /api/tracks/[id]/roadmap` omits skipped items (`?include_skipped=true`). Same defaults in `listTracks()` / `listRoadmapItems()`. | Choose the failure mode you'd notice. If the default included them, a consumer that forgets to filter (the Phase 5 ranking above all) would let archived tracks or skipped items silently compete for time. Excluding by default makes forgetting loud: something is visibly missing. |
 | **Delete vs soft-delete** | Hard `DELETE` only where nothing references the row and no memory hangs off it — currently **deadlines** only. Tracks archive (`status = 'archived'`); roadmap items skip (`status = 'skipped'`). | FKs are `RESTRICT` and history is data. A mistyped deadline should just go away; a track or roadmap item may be referenced by sessions and memories. |
-| **`topic_key` registry is never written by the roadmap API** | A roadmap item's `topic_key` (nullable) must already exist in that track's `topic_keys`; otherwise 400 on `topic_key`. Checked explicitly in `src/lib/roadmap.ts`; the composite FK is the backstop. | The registry exists so keys get reused instead of invented — it should be populated deliberately. Phase 2's `save_memory()` is what upserts it. Revisit if hand-authored roadmaps (or conversational track creation in Phase 3) need to mint keys. |
+| **`topic_key` registry is never written by the roadmap API** | A roadmap item's `topic_key` (nullable) must already exist in that track's `topic_keys`; otherwise 400 on `topic_key`. Checked explicitly in `src/lib/roadmap.ts`; the composite FK is the backstop. | The registry exists so keys get reused instead of invented — it should be populated deliberately. `saveMemory()` in `src/lib/memory.ts` is what upserts it; the roadmap check calls its `topicKeyExists()`. Revisit if hand-authored roadmaps (or conversational track creation in Phase 3) need to mint keys. |
 | **Roadmap positions** | New item: `position = max(position) + 100` for the track (first item 0), computed inside the INSERT over all items including skipped. PATCH may set any integer — positions are **not** unique. List orders by `position, created_at, id`. | Spacing makes inserting between two items a single update. Without a unique constraint, equal positions need a tiebreak or their order is whatever Postgres returns, which can change between queries. `id` is the last key because rows written in one transaction share `now()` and so tie on `created_at` too. Tested. |
 | **Tests** | `npm test` — `node:test` via `tsx`, files `src/**/*.test.ts`. DB tests run against the real database inside a transaction that is **always rolled back** (`inRolledBackTransaction` in `src/lib/test-db.ts`, with insert helpers for test fixtures). | No test framework dependency. Rolled-back transactions leave nothing behind and never trip the `track_relevance` append-only trigger. Needs `.env.local` (`DATABASE_URL`). |
 | **Unauthenticated `/api/*`** | Middleware returns JSON `401`, not a redirect | An API client should get a status code, not an HTML login page. Pages still redirect to `/login`. Routes also call `requireSession()` themselves (see WORKING-RULES). |
@@ -369,17 +428,17 @@ Not in `SPEC.md`; discovered while building. Follow them.
 | **Project rules** | Live in `docs/WORKING-RULES.md`; `CLAUDE.md` is just `@docs/WORKING-RULES.md` | `AGENTS.md` is **regenerated by `next dev`/`next build`** — anything written there is lost. Let it revert freely; ignore its diffs. |
 | **Neon** | Connection string only. No Neon CLI, MCP, skills or `neon.ts` | Drizzle already owns the database layer; a second config system is a future collision. Revisit only if schema debugging gets painful. |
 | **Neon region** | `us-east-1`, to match Vercel's default function region (`iad1`) | Cross-region queries add latency on every call, and context assembly makes several per session open. |
-| **`memories` full-text search on a small table** | `EXPLAIN` on the search-vector query shows a sequential scan, not an index scan, until the table has enough rows for the planner's cost math to favor `memories_search_vector_idx` | Correct planner behavior, not a broken index — a 3-row table will never justify a GIN index. Verified the index is real and gets picked by forcing it with `enable_seqscan = off`. |
+| **`memories` full-text search on a small table** | `EXPLAIN` on the search-vector query shows a sequential scan, not an index scan, until the table has enough rows for the planner's cost math to favor the GIN indexes (now `memories_search_vector_en_idx` / `_es_idx`) | Correct planner behavior, not a broken index — a 3-row table will never justify a GIN index. Verified the index is real and gets picked by forcing it with `enable_seqscan = off`. |
 | **`track_relevance` append-only escape hatch** | `ALTER TABLE track_relevance DISABLE TRIGGER track_relevance_append_only` → delete → `ENABLE TRIGGER` | The documented repair path for the append-only trigger. Exercised end-to-end during functional testing (to clean up a test row) and confirmed working. |
 
 ---
 
 ## Next up
 
-**Phase 2 — Memory layer.** `lib/memory.ts` and its four functions against
-Postgres, with full-text search and the topic-key registry (SPEC §7). Tested
-in isolation before anything depends on it. `save_memory()` is what upserts
-`topic_keys` — the roadmap API deliberately never does.
+**Phase 2 — Memory layer, continued.** `getTrackContext` (uses
+`searchMemory` in `"blend"` mode) and `saveSessionSummary` (SPEC §7), tested
+in isolation before anything depends on them. Phase 3's search tool: use
+`"text"` mode, and mind the ⚠ AND-semantics note under Status.
 
 ---
 

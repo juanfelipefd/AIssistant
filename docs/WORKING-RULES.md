@@ -45,8 +45,11 @@ if (denied) return denied;
 - Drizzle, not Prisma.
 - There is no `priority` column anywhere. Priority is always derived.
   Relevance, debt, urgency and staleness are stored; priority is concluded.
-- All memory access goes through lib/memory.ts. Nothing else touches the
-  memory tables.
+- All memory access goes through `src/lib/memory.ts`. It is the ONLY module
+  that reads or writes the `memories` and `topic_keys` tables — including
+  other lib modules (the roadmap API checks a key via `topicKeyExists()`)
+  and test helpers. Need something new from those tables? Add a function to
+  `memory.ts`.
 - All model calls go through `src/lib/ai.ts`. Never import
   `@anthropic-ai/sdk` anywhere else — the gateway is what enforces the
   monthly budget and writes every call to `token_usage`.

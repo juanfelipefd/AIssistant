@@ -208,19 +208,27 @@ messages
 
 -- Memory: the bitácora
 memories
-  id, track_id
-  topic_key         -- stable, e.g. 'calculus/improper-integrals'. NOT NULL.
+  id
+  track_id          -- nullable: null = a Desk memory (an unfiled idea)
+  topic_key         -- stable, e.g. 'calculus/improper-integrals'. Nullable.
                         -- Composite FK: (track_id, topic_key) -> topic_keys(track_id, key)
+                        -- CHECK: track_id and topic_key are both null or both
+                        -- set. An unfiled idea has no thread yet; filing gives
+                        -- it a home and a thread together.
   what, why, location, learned  -- `location` is the DB column name for what
                                     -- earlier drafts called `where_`
   source_session_id -- nullable: track-creation conversations aren't
                         -- `sessions` rows but can legitimately produce memories
   created_at
-  search_vector     -- generated tsvector over what/why/learned ONLY
-                        -- (deliberately excluding location), GIN indexed
+  search_vector_en  -- generated tsvectors over what/why/learned ONLY
+  search_vector_es      -- (deliberately excluding location), one 'english',
+                        -- one 'spanish', each GIN indexed. Memories mix both
+                        -- languages; a match in either column finds the row.
 
 topic_keys          -- registry, so keys get reused instead of invented
   id, track_id, key, description, last_used_at
+                        -- track-scoped (track_id NOT NULL): Desk memories
+                        -- carry no key, so there are no track-less keys
 
 -- Token accounting: one row per model call, written only by src/lib/ai.ts
 token_usage
@@ -270,7 +278,8 @@ into one.
 
 - **Same machinery as session chat.** A Desk conversation is a `sessions`
   row with `kind = 'open'` and no `track_id`; memories it produces have no
-  `track_id` until filed. Built in Phase 3 alongside the session chat.
+  `track_id` and no `topic_key` until filed. Built in Phase 3 alongside the
+  session chat.
 - **Separate conversations, not one endless thread.** Each Desk chat is its
   own session; recall across them is through memory search.
 - **An open chat never blocks real work.** The one-active-session rule
@@ -278,9 +287,11 @@ into one.
 - **Nothing is filed automatically.** Ideas stay unfiled until explicitly
   filed — no automatic sorting into tracks.
 
-Schema changes (pending migration): `sessions.track_id` nullable,
-`sessions.kind` enum `'track' | 'open'`, `memories.track_id` nullable, and
-the one-active-session partial index scoped to `kind = 'track'`.
+Schema changes. **Done (Phase 2):** `memories.track_id` and
+`memories.topic_key` nullable, with a CHECK that they're null together.
+**Pending (Phase 3):** `sessions.track_id` nullable, `sessions.kind` enum
+`'track' | 'open'`, and the one-active-session partial index scoped to
+`kind = 'track'`.
 
 ### Tools available during a session
 
@@ -367,11 +378,14 @@ concepts I repeatedly fumble and bring them up unprompted.
 
 ## 7. The memory contract
 
-All memory access goes through one module — `lib/memory.ts` — exposing exactly these functions. **Nothing else in the app touches the memory tables directly.** This is what keeps the storage decision reversible.
+All memory access goes through one module — `lib/memory.ts` — exposing exactly these functions. **Nothing else in the app touches the memory tables (`memories`, `topic_keys`) directly.** This is what keeps the storage decision reversible.
 
 ```ts
-saveMemory({ trackId, topicKey, what, why, where, learned })
+saveMemory({ trackId, topicKey, what, why, where, learned, sourceSessionId })
+                                    // trackId + topicKey both null = a Desk memory
 searchMemory({ trackId, query, limit })
+                                    // two labelled channels, merged: full-text
+                                    // matches and most recent; no blended score
 getTrackContext({ trackId })        // handoff + roadmap position + recent memory
 saveSessionSummary({ sessionId, done, stopped, next, blockers })
 ```
