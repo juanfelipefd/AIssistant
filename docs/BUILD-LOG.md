@@ -530,11 +530,9 @@ toggle so a skipped item can be restored.
   - Verified: all six return 401 unauthenticated against `next dev`. Not
     exercised authenticated against the live DB — it would leave real
     session rows that can't be deleted; the lib tests cover the behavior.
-- **Tests against the live DB and real sessions:** test helper
-  `setAsideActiveSessions(tx)` marks real active sessions abandoned inside
-  the rolled-back transaction. Without it, any test that opens a session
-  fails while you have one open. Also applied to the two memory tests that
-  insert an active session.
+- ~~Test helper `setAsideActiveSessions(tx)`~~, which set real active
+  sessions aside so tests could open one. Removed in the next entry: tests
+  no longer run against the real database.
 - **Tests**: 11 new in `sessions.test.ts` (54 in the suite): both CHECK
   directions, one-per-kind (both kinds together allowed, a second of either
   rejected — even on another track), unknown/archived/paused tracks, 11 h
@@ -543,6 +541,36 @@ toggle so a skipped item can be restored.
   list order/filter/limit. Mutation-checked: threshold 10 h or 14 h, no
   kind filter, no archived check and abandon without zero minutes each fail
   their test.
+
+### Phase 3 — tests move to the Neon `test` branch
+
+**Tests never touch the real database.** From Phase 3 on, the real
+database holds the actual bitácora — real sessions, real handoffs, and the
+memory history, which is the one asset this project cannot lose. Rolled-back
+transactions made that *probably* safe; a separate database makes it
+structurally safe. A slip in a test (a missed rollback, a `withDb` call, a
+bad cleanup) can now only damage disposable data.
+
+- **`DATABASE_URL_TEST`** (in `.env.local`) points at a Neon branch named
+  `test`. `src/lib/test-db.ts` builds its own pool on it.
+- **Fails loudly, never falls back.** `test-db.ts` throws *when it loads*
+  if `DATABASE_URL_TEST` is unset, or if it names the same database as
+  `DATABASE_URL` (same host and database name — different credentials or
+  query params don't count as a different database). Every DB test file
+  imports it, so a misconfigured suite fails before its first test. A
+  suite that silently falls back to production is worse than one that
+  doesn't run. Verified both ways: the 5 DB test files fail with
+  `REFUSING TO RUN`, and only the pure `format` tests run.
+- It also sets `process.env.DATABASE_URL` to the test URL in the test
+  process, so a stray `withDb()` in a test reaches the branch too.
+- **Migrations**: `npm run db:migrate:test` (`scripts/migrate.ts --test`,
+  same guard). **Run it after every `db:migrate`**, or the suite runs
+  against a stale schema. Verified: both databases at 6 migrations, with
+  the 0005 sessions changes.
+- `setAsideActiveSessions` removed: the test branch has no real sessions.
+- The branch was cut from the real database, so it holds copies of the
+  real tracks. Tests only add `__test__` rows and roll them back; reset the
+  branch from its parent in the Neon console whenever you like.
 
 ---
 
@@ -569,7 +597,7 @@ Not in `SPEC.md`; discovered while building. Follow them.
 | **Delete vs soft-delete** | Hard `DELETE` only where nothing references the row and no memory hangs off it — currently **deadlines** only. Tracks archive (`status = 'archived'`); roadmap items skip (`status = 'skipped'`). | FKs are `RESTRICT` and history is data. A mistyped deadline should just go away; a track or roadmap item may be referenced by sessions and memories. |
 | **`topic_key` registry is never written by the roadmap API** | A roadmap item's `topic_key` (nullable) must already exist in that track's `topic_keys`; otherwise 400 on `topic_key`. Checked explicitly in `src/lib/roadmap.ts`; the composite FK is the backstop. | The registry exists so keys get reused instead of invented — it should be populated deliberately. `saveMemory()` in `src/lib/memory.ts` is what upserts it; the roadmap check calls its `topicKeyExists()`. Revisit if hand-authored roadmaps (or conversational track creation in Phase 3) need to mint keys. |
 | **Roadmap positions** | New item: `position = max(position) + 100` for the track (first item 0), computed inside the INSERT over all items including skipped. PATCH may set any integer — positions are **not** unique. List orders by `position, created_at, id`. | Spacing makes inserting between two items a single update. Without a unique constraint, equal positions need a tiebreak or their order is whatever Postgres returns, which can change between queries. `id` is the last key because rows written in one transaction share `now()` and so tie on `created_at` too. Tested. |
-| **Tests** | `npm test` — `node:test` via `tsx`, files `src/**/*.test.ts`. DB tests run against the real database inside a transaction that is **always rolled back** (`inRolledBackTransaction` in `src/lib/test-db.ts`, with insert helpers for test fixtures). | No test framework dependency. Rolled-back transactions leave nothing behind and never trip the `track_relevance` append-only trigger. Needs `.env.local` (`DATABASE_URL`). |
+| **Tests** | `npm test` — `node:test` via `tsx`, files `src/**/*.test.ts`. DB tests run against the **Neon `test` branch** (`DATABASE_URL_TEST`), **never the real database**, inside a transaction that is **always rolled back** (`inRolledBackTransaction` in `src/lib/test-db.ts`, with insert helpers for test fixtures). `test-db.ts` refuses to load if `DATABASE_URL_TEST` is unset or names the real database. Migrate the branch with `npm run db:migrate:test` after every `db:migrate`. | No test framework dependency. The real database holds the bitácora and the memory history — the one asset this project can't lose. Rolled-back transactions never trip the `track_relevance` append-only trigger. Needs `.env.local` (`DATABASE_URL_TEST`). |
 | **Unauthenticated `/api/*`** | Middleware returns JSON `401`, not a redirect | An API client should get a status code, not an HTML login page. Pages still redirect to `/login`. Routes also call `requireSession()` themselves (see WORKING-RULES). |
 | **`dotenv`** | Required as a dev dependency | drizzle-kit runs outside Next.js, so it doesn't get automatic `.env.local` loading. |
 | **Project rules** | Live in `docs/WORKING-RULES.md`; `CLAUDE.md` is just `@docs/WORKING-RULES.md` | `AGENTS.md` is **regenerated by `next dev`/`next build`** — anything written there is lost. Let it revert freely; ignore its diffs. |
