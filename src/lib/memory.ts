@@ -198,8 +198,11 @@ export async function searchMemory(
 // ---------------------------------------------------------------------------
 
 export class SessionNotActiveError extends Error {
-  constructor(readonly sessionId: string) {
-    super(`session ${sessionId} is already closed; its handoff and minutes are write-once`);
+  constructor(
+    readonly sessionId: string,
+    readonly status: "closed" | "abandoned",
+  ) {
+    super(`session ${sessionId} is ${status}, not active; a session ends exactly once`);
     this.name = "SessionNotActiveError";
   }
 }
@@ -231,7 +234,9 @@ export async function saveSessionSummary(db: Db | Tx, input: SessionSummaryInput
       .where(eq(sessions.id, input.sessionId))
       .for("update");
     if (!current) return null;
-    if (current.status !== "active") throw new SessionNotActiveError(input.sessionId);
+    if (current.status !== "active") {
+      throw new SessionNotActiveError(input.sessionId, current.status);
+    }
 
     const [row] = await tx
       .update(sessions)
@@ -248,6 +253,7 @@ export async function saveSessionSummary(db: Db | Tx, input: SessionSummaryInput
       .returning();
     return {
       id: row.id,
+      kind: row.kind,
       track_id: row.trackId,
       status: row.status,
       started_at: row.startedAt.toISOString(),

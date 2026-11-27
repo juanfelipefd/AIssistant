@@ -282,13 +282,19 @@ export const sessionStatus = pgEnum("session_status", [
   "abandoned",
 ]);
 
+// 'track' = a work session on a track; 'open' = a Desk chat (no track) —
+// see docs/SPEC.md §6.
+export const sessionKind = pgEnum("session_kind", ["track", "open"]);
+
 export const sessions = pgTable(
   "sessions",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    trackId: uuid("track_id")
-      .notNull()
-      .references(() => tracks.id, { onDelete: "restrict" }),
+    kind: sessionKind("kind").notNull(),
+    // Null exactly when kind = 'open' (CHECK below).
+    trackId: uuid("track_id").references(() => tracks.id, {
+      onDelete: "restrict",
+    }),
     startedAt: timestamp("started_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -308,11 +314,17 @@ export const sessions = pgTable(
   },
   (table) => [
     index("sessions_track_id_status_idx").on(table.trackId, table.status),
-    // At most one status = 'active' row across the whole table — this
-    // product's premise is one live session at a time. Expressible directly
-    // through Drizzle's partial-index API (uniqueIndex().where(...)).
-    uniqueIndex("sessions_one_active_idx")
-      .on(table.status)
+    // Same both-or-neither discipline as memories: a track session has a
+    // track, a Desk chat has none.
+    check(
+      "sessions_kind_matches_track",
+      sql`(${table.kind} = 'track') = (${table.trackId} IS NOT NULL)`,
+    ),
+    // At most one active session PER KIND: one track session and one Desk
+    // chat may be open together (an idea mid-study needn't close calculus),
+    // but never two of either.
+    uniqueIndex("sessions_one_active_per_kind_idx")
+      .on(table.kind)
       .where(sql`${table.status} = 'active'`),
   ],
 );

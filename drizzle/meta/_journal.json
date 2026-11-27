@@ -36,6 +36,13 @@
       "when": 1795801852111,
       "tag": "0004_memories_desk_nullable_bilingual_search",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795817427197,
+      "tag": "0005_sessions_kind_desk",
+      "breakpoints": true
     }
   ]
 }

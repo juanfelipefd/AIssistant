@@ -1,7 +1,9 @@
 import "server-only";
 
+import { eq } from "drizzle-orm";
+
 import { withDb, type Tx } from "@/db";
-import { tracks } from "@/db/schema";
+import { sessions, tracks } from "@/db/schema";
 import { saveMemory } from "@/lib/memory";
 
 // Test-only helpers. DB tests run against the real database inside a
@@ -33,6 +35,19 @@ export async function insertTestTrack(
     .values({ name, kind: "study", charter: "", weeklyMinutesTarget: 60, status })
     .returning();
   return track;
+}
+
+/**
+ * Marks every real active session abandoned — inside the test's transaction,
+ * so it's rolled back with everything else. Tests run against the live
+ * database, and its one-active-session-per-kind index would otherwise make
+ * any test that opens a session fail while you have one open.
+ */
+export async function setAsideActiveSessions(tx: Tx) {
+  await tx
+    .update(sessions)
+    .set({ status: "abandoned" })
+    .where(eq(sessions.status, "active"));
 }
 
 /** Registers a topic key the only way the app does: by saving a memory. */
