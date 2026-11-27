@@ -1,10 +1,11 @@
 import "server-only";
 
-import { and, asc, desc, eq, lte, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, lte, ne } from "drizzle-orm";
 import { z } from "zod";
 
 import type { Db, Tx } from "@/db";
 import { trackKind, trackRelevance, trackStatus, tracks } from "@/db/schema";
+import { localDate } from "@/lib/format";
 
 // Track data access for the /api/tracks routes. The API speaks snake_case
 // (matching SPEC §5 and the database), so rows are serialized below.
@@ -65,7 +66,7 @@ export const updateTrackSchema = z
 export const appendRelevanceSchema = z.strictObject({
   weight: weightSchema,
   rationale: rationaleSchema,
-  // Defaults to today (database date).
+  // Defaults to today (APP_TIME_ZONE calendar date).
   effective_from: z.iso.date().optional(),
 });
 
@@ -113,17 +114,19 @@ function relevanceJson(relevance: RelevanceRow) {
 
 /**
  * Current relevance per track: the row with the latest effective_from on or
- * before today (database date), newest created_at breaking ties, then id —
+ * before `today` (an APP_TIME_ZONE calendar date — never the database's
+ * current_date, which is UTC and flips at 19:00 Bogotá), newest created_at
+ * breaking ties, then id —
  * rows written in one transaction share now(), so created_at alone isn't a
  * total order. Same keys as the relevance history in getTrack().
  */
-async function currentRelevance(db: Db | Tx, trackId?: string) {
+async function currentRelevance(db: Db | Tx, today: string, trackId?: string) {
   const rows = await db
     .selectDistinctOn([trackRelevance.trackId])
     .from(trackRelevance)
     .where(
       and(
-        lte(trackRelevance.effectiveFrom, sql`current_date`),
+        lte(trackRelevance.effectiveFrom, today),
         trackId === undefined ? undefined : eq(trackRelevance.trackId, trackId),
       ),
     )
@@ -136,7 +139,12 @@ async function currentRelevance(db: Db | Tx, trackId?: string) {
   return new Map(rows.map((row) => [row.trackId, row]));
 }
 
-export async function createTrack(db: Db | Tx, input: CreateTrackInput) {
+/** `now` decides the opening relevance's effective_from; injectable for tests. */
+export async function createTrack(
+  db: Db | Tx,
+  input: CreateTrackInput,
+  { now = new Date() }: { now?: Date } = {},
+) {
   return db.transaction(async (tx) => {
     const [track] = await tx
       .insert(tracks)
@@ -153,7 +161,7 @@ export async function createTrack(db: Db | Tx, input: CreateTrackInput) {
         trackId: track.id,
         weight: input.relevance.weight,
         rationale: input.relevance.rationale,
-        effectiveFrom: sql`current_date`,
+        effectiveFrom: localDate(now),
       })
       .returning();
     return { ...trackJson(track), current_relevance: relevanceJson(relevance) };
@@ -168,7 +176,7 @@ export async function createTrack(db: Db | Tx, input: CreateTrackInput) {
  */
 export async function listTracks(
   db: Db | Tx,
-  { includeArchived = false }: { includeArchived?: boolean } = {},
+  { includeArchived = false, now = new Date() }: { includeArchived?: boolean; now?: Date } = {},
 ) {
   const [rows, current] = await Promise.all([
     db
@@ -176,7 +184,7 @@ export async function listTracks(
       .from(tracks)
       .where(includeArchived ? undefined : ne(tracks.status, "archived"))
       .orderBy(asc(tracks.createdAt)),
-    currentRelevance(db),
+    currentRelevance(db, localDate(now)),
   ]);
   return rows.map((track) => {
     const relevance = current.get(track.id);
@@ -187,7 +195,11 @@ export async function listTracks(
   });
 }
 
-export async function getTrack(db: Db | Tx, id: string) {
+export async function getTrack(
+  db: Db | Tx,
+  id: string,
+  { now = new Date() }: { now?: Date } = {},
+) {
   const [track] = await db.select().from(tracks).where(eq(tracks.id, id));
   if (!track) {
     return null;
@@ -202,7 +214,7 @@ export async function getTrack(db: Db | Tx, id: string) {
         desc(trackRelevance.createdAt),
         desc(trackRelevance.id),
       ),
-    currentRelevance(db, id),
+    currentRelevance(db, localDate(now), id),
   ]);
   const relevance = current.get(id);
   return {
@@ -240,6 +252,7 @@ export async function appendRelevance(
   db: Db | Tx,
   trackId: string,
   input: AppendRelevanceInput,
+  { now = new Date() }: { now?: Date } = {},
 ) {
   if (!(await trackExists(db, trackId))) {
     return null;
@@ -250,7 +263,7 @@ export async function appendRelevance(
       trackId,
       weight: input.weight,
       rationale: input.rationale,
-      effectiveFrom: input.effective_from ?? sql`current_date`,
+      effectiveFrom: input.effective_from ?? localDate(now),
     })
     .returning();
   return relevanceJson(relevance);
