@@ -186,12 +186,17 @@ calendar_blocks               -- overrides and additions for a specific date
 
 -- Sessions: the unit of record
 sessions
-  id, track_id
+  id
+  kind              -- 'track' | 'open' (a Desk chat, §6)
+  track_id          -- nullable: null exactly when kind = 'open' (CHECK)
   started_at, ended_at
   actual_minutes    -- write-once at session close; NOT derived from
                         -- ended_at - started_at (the honest worked-minutes
                         -- number matters more than wall-clock delta)
   status            -- 'active' | 'closed' | 'abandoned'
+                        -- at most one active session PER KIND (partial
+                        -- unique index): one track session and one Desk
+                        -- chat may be open together, never two of either
   handoff_done      -- what got accomplished
   handoff_stopped   -- exactly where you stopped
   handoff_next      -- the next concrete action
@@ -282,16 +287,19 @@ into one.
   session chat.
 - **Separate conversations, not one endless thread.** Each Desk chat is its
   own session; recall across them is through memory search.
-- **An open chat never blocks real work.** The one-active-session rule
-  applies to `kind = 'track'` sessions only.
+- **An open chat never blocks real work.** The one-active-session rule is
+  per kind: one active track session and one active Desk chat can be open
+  at the same time — an idea striking mid-study doesn't require closing the
+  study session — but never two of either, so abandoned Desk chats can't
+  pile up.
 - **Nothing is filed automatically.** Ideas stay unfiled until explicitly
   filed — no automatic sorting into tracks.
 
-Schema changes. **Done (Phase 2):** `memories.track_id` and
+Schema: **complete.** Memory side (Phase 2): `memories.track_id` and
 `memories.topic_key` nullable, with a CHECK that they're null together.
-**Pending (Phase 3):** `sessions.track_id` nullable, `sessions.kind` enum
-`'track' | 'open'`, and the one-active-session partial index scoped to
-`kind = 'track'`.
+Sessions side (Phase 3): `sessions.kind` enum `'track' | 'open'`,
+`sessions.track_id` nullable, a CHECK that `kind = 'track'` exactly when
+`track_id` is set, and the one-active-session index made unique per kind.
 
 ### Tools available during a session
 

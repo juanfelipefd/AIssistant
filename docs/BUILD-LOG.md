@@ -28,7 +28,9 @@ all by hand. Conversational track creation moved to Phase 3.
 blend or text-only), `saveSessionSummary`, `getTrackContext`. The memory
 side of the Desk schema is migrated.
 
-**Next: Phase 3 — sessions and chat.**
+**Phase 3 — Sessions and chat: in progress.** Session 1 done: the session
+lifecycle (data layer + API, no chat yet) and the rest of the Desk schema.
+Nothing about the Desk schema is pending.
 
 > **⚠ Phase 3 must read this — full-text search requires EVERY word.**
 > `searchMemory` uses `websearch_to_tsquery`, which ANDs the query's words.
@@ -470,19 +472,85 @@ toggle so a skipped item can be restored.
   cap, a rewritable closed session and Dates leaking into the context each
   fail exactly their test.
 
+### Phase 3, session 1 — session lifecycle and the rest of the Desk schema (no chat, no model calls)
+
+- **Migration `0005_sessions_kind_desk`** (applied) completes the Desk:
+  - new enum `session_kind` (`'track' | 'open'`); `sessions.kind` NOT NULL.
+    Hand-edited to add it with `DEFAULT 'track'` (backfill) and then drop
+    the default, so every insert must state its kind. (The table was empty;
+    the backfill is for correctness, not need.)
+  - `sessions.track_id` nullable, with CHECK
+    `sessions_kind_matches_track`: `(kind = 'track') = (track_id IS NOT
+    NULL)` — the same both-or-neither discipline as memories.
+  - `sessions_one_active_idx` (unique on `status` where active) replaced by
+    **`sessions_one_active_per_kind_idx`**: unique on `kind` where
+    `status = 'active'`. One active track session AND one active Desk chat
+    at once; never two of either. This reverses SPEC §6's earlier "the rule
+    applies to track sessions only": with no rule at all, abandoned Desk
+    chats would pile up. SPEC updated.
+- **`src/lib/sessions.ts`** — the lifecycle. memory.ts owns the handoff
+  write; this module owns open/close/abandon.
+  - `openSession({ trackId | null })`: kind derived from `trackId`. Throws
+    `TrackNotFoundError`, `TrackArchivedError` (paused tracks open fine),
+    `ActiveSessionExistsError` (carries the active session). Returns
+    `{ session, auto_abandoned }`.
+  - **Stale sessions (`STALE_SESSION_HOURS = 12`)**: an active session of
+    the same kind that started more than 12 h ago is abandoned in the same
+    transaction and reported as `auto_abandoned`. Under 12 h it's an error,
+    so resuming vs abandoning is a conscious choice. The age is computed in
+    SQL (`started_at < now() - 12 h`), never from the app clock.
+  - Opens of one kind are serialized with `pg_advisory_xact_lock`: with no
+    active row there is nothing for `FOR UPDATE` to lock, so two
+    simultaneous opens (a double-click) would both pass the check and the
+    loser would hit the unique index as a raw 500 instead of a 409.
+  - `closeSession(id, handoff, actualMinutes)` → `saveSessionSummary`.
+  - `abandonSession(id)`: `status = 'abandoned'`, `ended_at = now()`,
+    `actual_minutes = 0`, no handoff. `actual_minutes` is null while a
+    session is active; it becomes a number exactly when the session ends.
+  - Closing or abandoning a session that already ended throws
+    `SessionNotActiveError` (now carries `status`; message no longer says
+    "closed" for an abandoned one). Unknown id → null.
+  - `getSession(id)` (messages by `created_at, id`), `getActiveSession(kind)`,
+    `listSessions({ trackId?, limit })` (by `started_at desc, id desc`).
+  - `saveSessionSummary`'s result now includes `kind`.
+  - Serialized `handoff` is an object only for a closed session; `null` for
+    active and abandoned ones.
+- **API** (all `requireSession()`, zod `strictObject`, snake_case):
+  - `POST /api/sessions` `{ track_id: uuid | null }` — `track_id` is
+    required, so a Desk chat is an explicit null, never a forgotten field.
+    201 `{ session, auto_abandoned }`; 400 on `track_id` for an unknown or
+    archived track; 409 `{ error, active_session }`.
+  - `GET /api/sessions?track_id=&limit=` (default 20, max 100).
+  - `GET /api/sessions/active?kind=track|open` → the session or `null`.
+  - `GET /api/sessions/[id]` → detail with messages; 404.
+  - `POST /api/sessions/[id]/close` `{ done, stopped, next, blockers | null,
+    actual_minutes }` — the three handoff texts must be non-empty. 404; 409
+    `{ error, status }` if already ended.
+  - `POST /api/sessions/[id]/abandon` — no body. 404; 409.
+  - Verified: all six return 401 unauthenticated against `next dev`. Not
+    exercised authenticated against the live DB — it would leave real
+    session rows that can't be deleted; the lib tests cover the behavior.
+- **Tests against the live DB and real sessions:** test helper
+  `setAsideActiveSessions(tx)` marks real active sessions abandoned inside
+  the rolled-back transaction. Without it, any test that opens a session
+  fails while you have one open. Also applied to the two memory tests that
+  insert an active session.
+- **Tests**: 11 new in `sessions.test.ts` (54 in the suite): both CHECK
+  directions, one-per-kind (both kinds together allowed, a second of either
+  rejected — even on another track), unknown/archived/paused tracks, 11 h
+  refused, 13 h auto-abandoned (and a stale Desk chat left alone by a track
+  open), close twice, abandon then close, message order, active per kind,
+  list order/filter/limit. Mutation-checked: threshold 10 h or 14 h, no
+  kind filter, no archived check and abandon without zero minutes each fail
+  their test.
+
 ---
 
 ## Pending schema changes
 
 Decided, not yet migrated. Migrate when the slice that needs it is built.
 
-- **The Desk — open, track-less conversations** (SPEC §6, build in Phase 3
-  with session chat). The memory side is done (Phase 2, session 1); the
-  sessions side is pending:
-  - `sessions.track_id` → nullable
-  - new `sessions.kind` enum: `'track' | 'open'`
-  - `sessions_one_active_idx` (one active session) scoped to
-    `kind = 'track'` only, so an open chat never blocks real work
+- None. The Desk schema was completed in Phase 3, session 1.
 
 ---
 
@@ -515,10 +583,11 @@ Not in `SPEC.md`; discovered while building. Follow them.
 
 ## Next up
 
-**Phase 3 — Sessions and chat.** Context assembly calls `getTrackContext`;
-closing a session calls `saveSessionSummary`. The search tool uses
-`searchMemory` in `"text"` mode — mind the ⚠ AND-semantics note under
-Status.
+**Phase 3 — Sessions and chat, session 2+.** The lifecycle exists
+(`src/lib/sessions.ts`); next is the chat on top of it: context assembly
+calls `getTrackContext`, closing goes through `closeSession`. The search
+tool uses `searchMemory` in `"text"` mode — mind the ⚠ AND-semantics note
+under Status.
 
 ---
 
