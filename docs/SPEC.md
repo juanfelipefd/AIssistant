@@ -387,7 +387,9 @@ searchMemory({ trackId, query, limit })
                                     // two labelled channels, merged: full-text
                                     // matches and most recent; no blended score
 getTrackContext({ trackId })        // handoff + roadmap position + recent memory
-saveSessionSummary({ sessionId, done, stopped, next, blockers })
+                                    // + this week's budget, as one JSON object
+saveSessionSummary({ sessionId, done, stopped, next, blockers, actualMinutes })
+                                    // closes the session; all of it write-once
 ```
 
 Four disciplines, adapted from Engram:

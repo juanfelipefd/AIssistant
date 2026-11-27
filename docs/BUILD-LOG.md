@@ -23,9 +23,12 @@ Before the first model call on the deployed app, Vercel needs
 API and UI for tracks, append-only relevance, deadlines and roadmap items,
 all by hand. Conversational track creation moved to Phase 3.
 
-**Phase 2 — Memory layer: in progress.** Session 1 done: `saveMemory` and
-`searchMemory`, bilingual full-text search, the memory side of the Desk
-schema. Next: `getTrackContext` and `saveSessionSummary`.
+**Phase 2 — Memory layer: complete.** All four SPEC §7 functions in
+`src/lib/memory.ts`: `saveMemory`, `searchMemory` (bilingual full-text,
+blend or text-only), `saveSessionSummary`, `getTrackContext`. The memory
+side of the Desk schema is migrated.
+
+**Next: Phase 3 — sessions and chat.**
 
 > **⚠ Phase 3 must read this — full-text search requires EVERY word.**
 > `searchMemory` uses `websearch_to_tsquery`, which ANDs the query's words.
@@ -36,7 +39,9 @@ schema. Next: `getTrackContext` and `saveSessionSummary`.
 > words wrong. **Mitigation when the search tool is built:** instruct the
 > model to issue single-concept queries, not multi-word mixed-language
 > ones. Add an OR fallback only if real failures show up — not
-> pre-emptively.
+> pre-emptively. The same applies to `getTrackContext`, whose query is the
+> current roadmap item's title: a long mixed-language title can come back
+> with recency only. Write titles as short concepts.
 
 ---
 
@@ -252,8 +257,9 @@ manifest alone gives installed + standalone; offline belongs to Phase 6.
 - No delete endpoint (`DELETE` → 405). Archiving is `PATCH {"status":"archived"}`.
 - PATCH writes only `tracks`; relevance keys in its body are rejected (400).
   Relevance changes only by appending a row.
-- "Current relevance" = latest `effective_from <= current_date` (database
-  date, i.e. UTC), newest `created_at` breaking ties, then `id` — so changing
+- "Current relevance" = latest `effective_from <=` today (originally the
+  database's UTC `current_date`; since Phase 2 the Bogotá date — see
+  "Local time" in Phase 2 session 2), newest `created_at` breaking ties, then `id` — so changing
   your mind twice in one day resolves to the later judgement, and rows tied
   on both (one transaction shares one `now()`) still resolve the same way on
   every query. Same total-order rule as roadmap positions. Future-dated rows work
@@ -300,7 +306,7 @@ to `/tracks`.
 - **Charter markdown:** `react-markdown` (server-rendered, raw HTML not
   rendered) + `@tailwindcss/typography` (`prose`, `dark:prose-invert`).
 - **Display arithmetic in `src/lib/format.ts`** (pure, safe on both sides):
-  `formatMinutes`, `daysUntil` (UTC calendar days, matching `current_date`),
+  `formatMinutes`, `daysUntil` (calendar days in `APP_TIME_ZONE`; UTC until Phase 2),
   weight labels. Unit-tested.
 - Relevance history shows newest first, marks the current row and labels
   future-dated rows "scheduled".
@@ -391,6 +397,79 @@ toggle so a skipped item can be restored.
   Mutation-checked: dropping the Spanish column, the transaction, or the
   track filter each fails exactly its test.
 
+### Phase 2, session 2 — composed memory operations
+
+- **`saveSessionSummary({ sessionId, done, stopped, next, blockers,
+  actualMinutes })`** — one transaction: lock the row (`FOR UPDATE`), refuse
+  unless `status = 'active'`, then write the four handoff fields,
+  `actual_minutes`, `ended_at = now()` and `status = 'closed'`. Null for an
+  unknown session; `SessionNotActiveError` for a closed one — handoff and
+  minutes are write-once.
+  - **`actualMinutes` added to the SPEC signature.** The schema makes
+    `actual_minutes` write-once at close and this function *is* the close, so
+    without it no session would ever count toward the weekly budget.
+- **`getTrackContext({ trackId, now? })`** — the SPEC §6 session-open
+  assembly, as one plain-JSON object (strings, numbers, nulls, arrays; no
+  Dates — a test asserts it survives a JSON round trip unchanged). Null for
+  an unknown track. Shape (`TrackContext`): `track_id`, `as_of`,
+  `handoff | null`, `roadmap { in_progress, next_todo }`, `memories`,
+  `budget { week_start, week_end, time_zone, target_minutes,
+  actual_minutes, remaining_minutes }`.
+  - **Handoff**: the newest *closed* session of the track (`ended_at`, then
+    `id`). Null before the first one.
+  - **Roadmap**: every `in_progress` item, then the next 3 `todo` by
+    position (`CONTEXT_NEXT_TODO_COUNT`). Its own item projection, not the
+    API's (that one carries Dates).
+  - **Memories**: `searchMemory` in blend mode, capped at 8
+    (`CONTEXT_MEMORY_LIMIT`). The query is the current item's title — first
+    in-progress, else first todo; no roadmap (a habit) means an empty query,
+    so recency only.
+  - **Budget**: `SUM(actual_minutes)` of the track's sessions **started**
+    in the ISO week (Monday 00:00 – Sunday 23:59:59) containing `now`,
+    half-open interval. `remaining_minutes = target − actual`, negative when
+    over. Track-only; SPEC §6's "and overall" waits for Phase 3's assembly,
+    which has every track.
+  - The week is in local time — see the next bullet.
+- **Local time: `APP_TIME_ZONE = "America/Bogota"`** (`src/lib/format.ts`),
+  the app's one definition of "today" and "this week". Monday 00:00 local
+  through Sunday 23:59:59 local.
+  - **Why not UTC:** the weekly budget is a behavioral signal read nightly,
+    not an accounting boundary. A UTC week flips at 19:00 Sunday local, so a
+    Sunday-evening session would count toward next week while the assistant
+    reports you as behind — the system contradicting your own experience.
+  - **The token-budget month stays UTC** (`lib/ai.ts`): it's a cost guard,
+    not something anyone reads at 21:00.
+  - **Bogotá has no DST**, so a day is always 24 h and the week always
+    exactly 168 h. If this ever has to handle a DST zone, that assumption
+    breaks — re-check every date computation before switching. (Today's
+    code happens to be DST-safe: the week bounds are local midnights
+    converted with `AT TIME ZONE`, and `daysUntil` subtracts calendar dates,
+    not instants. Don't rely on that staying true.)
+  - **Same bug found in current relevance, and fixed.** The database
+    session runs in GMT, so `current_date` is the UTC date. From 19:00 to
+    midnight Bogotá it was already tomorrow: a relevance scheduled for
+    tomorrow went current five hours early, and the *default*
+    `effective_from` (on track creation and on appending relevance) stamped
+    an evening judgement with tomorrow's date. `daysUntil` had it too
+    (a deadline due tomorrow showed "today" after 19:00). All three now use
+    the local date: `localDate(now)` computed in the app and passed to SQL
+    as a parameter. `current_date` no longer appears in `src/`. `getTrack`,
+    `listTracks`, `createTrack` and `appendRelevance` take an optional
+    `now` for tests.
+  - Tests at the local edges: Sunday 23:59:59 / Monday 00:00 local, a
+    Sunday 21:00 session (UTC already says Monday) counted in its own week,
+    a relevance for tomorrow inactive at 21:00 and active at 00:00 local,
+    evening defaults to today's local date. Setting the zone back to `UTC`
+    fails all four.
+- `memory.ts` imports `listRoadmapItems` from `roadmap.ts`, which imports
+  `topicKeyExists` from `memory.ts`. A cycle, but harmless: both are only
+  used at call time, never at module load.
+- **Tests**: 11 new (26 in `memory.test.ts`, 43 in the suite after the
+  local-time fix). Mutation-checked:
+  an inclusive or exclusive week bound, oldest-first handoff, no memory
+  cap, a rewritable closed session and Dates leaking into the context each
+  fail exactly their test.
+
 ---
 
 ## Pending schema changes
@@ -429,16 +508,17 @@ Not in `SPEC.md`; discovered while building. Follow them.
 | **Neon** | Connection string only. No Neon CLI, MCP, skills or `neon.ts` | Drizzle already owns the database layer; a second config system is a future collision. Revisit only if schema debugging gets painful. |
 | **Neon region** | `us-east-1`, to match Vercel's default function region (`iad1`) | Cross-region queries add latency on every call, and context assembly makes several per session open. |
 | **`memories` full-text search on a small table** | `EXPLAIN` on the search-vector query shows a sequential scan, not an index scan, until the table has enough rows for the planner's cost math to favor the GIN indexes (now `memories_search_vector_en_idx` / `_es_idx`) | Correct planner behavior, not a broken index — a 3-row table will never justify a GIN index. Verified the index is real and gets picked by forcing it with `enable_seqscan = off`. |
+| **One time zone: `America/Bogota`** | "Today" and "this week" are always `APP_TIME_ZONE` dates (`localDate()` in `src/lib/format.ts`). Never use the database's `current_date` or `date_trunc` without `AT TIME ZONE`: the DB session is GMT. Exception: the token-budget month is UTC. | Budgets and relevance are read in the evening; a UTC boundary flips at 19:00 local. See Phase 2 session 2. |
 | **`track_relevance` append-only escape hatch** | `ALTER TABLE track_relevance DISABLE TRIGGER track_relevance_append_only` → delete → `ENABLE TRIGGER` | The documented repair path for the append-only trigger. Exercised end-to-end during functional testing (to clean up a test row) and confirmed working. |
 
 ---
 
 ## Next up
 
-**Phase 2 — Memory layer, continued.** `getTrackContext` (uses
-`searchMemory` in `"blend"` mode) and `saveSessionSummary` (SPEC §7), tested
-in isolation before anything depends on them. Phase 3's search tool: use
-`"text"` mode, and mind the ⚠ AND-semantics note under Status.
+**Phase 3 — Sessions and chat.** Context assembly calls `getTrackContext`;
+closing a session calls `saveSessionSummary`. The search tool uses
+`searchMemory` in `"text"` mode — mind the ⚠ AND-semantics note under
+Status.
 
 ---
 
