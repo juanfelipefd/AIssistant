@@ -19,7 +19,11 @@ Before the first model call on the deployed app, Vercel needs
 `ANTHROPIC_API_KEY` and `MONTHLY_BUDGET_USD` — without the budget,
 `callModel()` refuses every call, by design.
 
-**Next: Phase 1.**
+**Phase 1 — Tracks, charters and relevance: complete.**
+API and UI for tracks, append-only relevance, deadlines and roadmap items,
+all by hand. Conversational track creation moved to Phase 3.
+
+**Next: Phase 2 — memory layer.**
 
 ---
 
@@ -267,6 +271,66 @@ routes).
 - Verified with 10 tests plus real HTTP requests; verification rows removed
   afterwards in one transaction (escape hatch for `track_relevance`).
 
+### Phase 1 · Session 3 — First UI (read + create)
+`src/app/(app)/**` · `/tracks` (list, archived hidden behind a toggle link),
+`/tracks/new` (create form), `/tracks/[id]` (read-only detail). `/` redirects
+to `/tracks`.
+
+- **Server components everywhere except the form.** Pages call `src/lib`
+  functions directly through `withDb()`; the only client component is
+  `track-form.tsx`, which POSTs to `/api/tracks` and shows the API's
+  per-field `issues` inline. Server data the form needs (the `kind` enum) is
+  passed down as props, so the client never imports server code. Verified:
+  zero DB-driver / `DATABASE_URL` references in `.next/static`.
+- **`(app)` route group** gives signed-in pages a shared header without
+  touching `/login`. URLs are unchanged.
+- **Charter markdown:** `react-markdown` (server-rendered, raw HTML not
+  rendered) + `@tailwindcss/typography` (`prose`, `dark:prose-invert`).
+- **Display arithmetic in `src/lib/format.ts`** (pure, safe on both sides):
+  `formatMinutes`, `daysUntil` (UTC calendar days, matching `current_date`),
+  weight labels. Unit-tested.
+- Relevance history shows newest first, marks the current row and labels
+  future-dated rows "scheduled".
+- Verified in a real browser (Playwright) at 390×844, light and dark: sign-in
+  → list → form (missing weight blocked by the browser; whitespace rationale
+  rejected by the API and shown inline, nothing written) → valid create
+  wrote both rows → detail with charter, deadlines, roadmap, history →
+  archive toggle. Verification rows removed afterwards.
+- **Windows gotcha:** `curl` from Git Bash doesn't send non-ASCII as UTF-8 —
+  an em dash arrived as `�`. Test data only; the browser form round-trips
+  UTF-8 correctly. Use the form or a script, not bash `curl`, for non-ASCII.
+
+### Phase 1 · Session 4 — Editing (closes Phase 1)
+`/tracks/[id]/edit` (name, charter, weekly target, status — archiving is
+here). On the detail page: append relevance, add/edit/delete deadlines
+(delete asks for confirmation), add/edit roadmap items (status, position
+as a plain number, topic_key; `skipped` is the removal), "Show skipped"
+toggle so a skipped item can be restored.
+
+- **The relevance UI teaches append-only.** The button says "Add a relevance
+  entry", never "edit"; the form states that it adds to the history and that
+  the current entry stays exactly as it is; the submit says "Add to
+  history". The edit-track page points relevance changes back to the
+  detail page. Verified: after two appends from the browser, the original
+  row was byte-identical in the database (`created_at` included).
+- **Shared client form helpers** in `src/app/(app)/_components/form.tsx`:
+  `sendJson()` (maps the API's 400 `issues` to fields), `FieldError` /
+  `FormError`, `orNull()` (blank → `null` for nullable fields), styles.
+- **`useRefresh()` — refresh and close in one transition.** Found in the
+  browser: after "Add item" the form closed *before* `router.refresh()`
+  delivered the new row, so for a moment the item looked lost. Wrapping
+  `router.refresh()` and the form's close in one `startTransition` makes them
+  land in the same render; the button shows "Saving…" until the new data is
+  on screen. Every in-place form uses it. Matters most on a phone connection.
+- Verified in a real browser at 390×844, light and dark: relevance appends
+  (incl. a future-dated "scheduled" one), deadline add/edit, delete with the
+  confirm dismissed (kept) and accepted (gone), roadmap add at 0/100/200/300,
+  unregistered topic_key rejected inline, position 50 reorders, skipped item
+  leaves the default view and returns under "Show skipped", archiving via the
+  edit page removes the track from the default list and "Show archived"
+  brings it back. Verification rows (`__verify__*` only) removed afterwards;
+  the real tracks were untouched.
+
 ---
 
 ## Pending schema changes
@@ -312,9 +376,10 @@ Not in `SPEC.md`; discovered while building. Follow them.
 
 ## Next up
 
-**Phase 1** — the API is done: tracks, relevance, deadlines, roadmap items.
-Remaining: the hand-editing UI on top of it. Conversational track creation
-moved to Phase 3 (SPEC §9).
+**Phase 2 — Memory layer.** `lib/memory.ts` and its four functions against
+Postgres, with full-text search and the topic-key registry (SPEC §7). Tested
+in isolation before anything depends on it. `save_memory()` is what upserts
+`topic_keys` — the roadmap API deliberately never does.
 
 ---
 
