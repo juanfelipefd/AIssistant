@@ -1,7 +1,8 @@
 import "server-only";
 
 import { withDb, type Tx } from "@/db";
-import { topicKeys, tracks } from "@/db/schema";
+import { tracks } from "@/db/schema";
+import { saveMemory } from "@/lib/memory";
 
 // Test-only helpers. DB tests run against the real database inside a
 // transaction that is always rolled back — nothing persists, and the
@@ -34,6 +35,15 @@ export async function insertTestTrack(
   return track;
 }
 
+/** Registers a topic key the only way the app does: by saving a memory. */
 export async function insertTestTopicKey(tx: Tx, trackId: string, key: string) {
-  await tx.insert(topicKeys).values({ trackId, key });
+  await saveMemory(tx, {
+    trackId,
+    topicKey: key,
+    what: "__test__ key registration",
+    why: "",
+    where: "",
+    learned: "",
+    sourceSessionId: null,
+  });
 }

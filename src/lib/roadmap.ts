@@ -4,7 +4,8 @@ import { and, asc, eq, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import type { Db, Tx } from "@/db";
-import { roadmapItems, roadmapItemStatus, topicKeys } from "@/db/schema";
+import { roadmapItems, roadmapItemStatus } from "@/db/schema";
+import { topicKeyExists } from "@/lib/memory";
 import { trackExists } from "@/lib/tracks";
 
 // Roadmap item data access for /api/tracks/[id]/roadmap and /api/roadmap/[id].
@@ -17,7 +18,7 @@ import { trackExists } from "@/lib/tracks";
 //   moves out; a redundant 'done' keeps the original completion time.
 // - topic_key, when given, must already exist in that track's topic_keys
 //   registry. The API never creates registry rows — the registry is
-//   populated deliberately, by save_memory() in Phase 2.
+//   populated deliberately, by saveMemory() in lib/memory.ts.
 
 export class UnknownTopicKeyError extends Error {
   constructor(readonly topicKey: string) {
@@ -102,11 +103,7 @@ async function assertTopicKeyRegistered(
   if (topicKey === null || topicKey === undefined) {
     return;
   }
-  const [row] = await db
-    .select({ id: topicKeys.id })
-    .from(topicKeys)
-    .where(and(eq(topicKeys.trackId, trackId), eq(topicKeys.key, topicKey)));
-  if (!row) {
+  if (!(await topicKeyExists(db, trackId, topicKey))) {
     throw new UnknownTopicKeyError(topicKey);
   }
 }

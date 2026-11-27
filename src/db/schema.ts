@@ -361,10 +361,12 @@ export const memories = pgTable(
   "memories",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    trackId: uuid("track_id")
-      .notNull()
-      .references(() => tracks.id, { onDelete: "restrict" }),
-    topicKey: text("topic_key").notNull(),
+    // Both null for a Desk memory (an unfiled idea): it has no home and no
+    // thread yet. Filing gives it both together — see the CHECK below.
+    trackId: uuid("track_id").references(() => tracks.id, {
+      onDelete: "restrict",
+    }),
+    topicKey: text("topic_key"),
     what: text("what").notNull(),
     why: text("why").notNull(),
     // This is the SPEC's `where_` field, renamed to `location` (self
@@ -391,6 +393,13 @@ export const memories = pgTable(
       foreignColumns: [topicKeys.trackId, topicKeys.key],
       name: "memories_track_id_topic_key_fk",
     }).onDelete("restrict"),
+    // The composite FK is MATCH SIMPLE: it isn't checked when either column
+    // is null. This CHECK closes that gap — a key without a track (unchecked
+    // free text) is rejected outright.
+    check(
+      "memories_track_and_topic_key_together",
+      sql`(${table.trackId} IS NULL) = (${table.topicKey} IS NULL)`,
+    ),
   ],
 );
 
