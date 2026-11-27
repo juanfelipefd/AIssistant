@@ -3,7 +3,9 @@ import "server-only";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 
 import type { Db, Tx } from "@/db";
-import { memories, topicKeys } from "@/db/schema";
+import { memories, sessions, topicKeys, tracks } from "@/db/schema";
+import { APP_TIME_ZONE } from "@/lib/format";
+import { listRoadmapItems } from "@/lib/roadmap";
 
 // The memory gateway. This module is the ONLY code that touches the
 // `memories` and `topic_keys` tables (docs/WORKING-RULES.md).
@@ -189,4 +191,226 @@ export async function searchMemory(
     recent.map(serializeMemory),
     limit,
   );
+}
+
+// ---------------------------------------------------------------------------
+// saveSessionSummary — "where am I", as opposed to memories' "what do I know"
+// ---------------------------------------------------------------------------
+
+export class SessionNotActiveError extends Error {
+  constructor(readonly sessionId: string) {
+    super(`session ${sessionId} is already closed; its handoff and minutes are write-once`);
+    this.name = "SessionNotActiveError";
+  }
+}
+
+export type SessionSummaryInput = {
+  sessionId: string;
+  done: string;
+  stopped: string;
+  next: string;
+  blockers: string | null;
+  /** Worked minutes, as reported — not ended_at − started_at (see schema). */
+  actualMinutes: number;
+};
+
+/**
+ * Closes an active session: writes the handoff and the worked minutes, sets
+ * ended_at and status = 'closed'. Returns null for an unknown session;
+ * throws SessionNotActiveError for a closed one (all of it is write-once).
+ */
+export async function saveSessionSummary(db: Db | Tx, input: SessionSummaryInput) {
+  if (!Number.isInteger(input.actualMinutes) || input.actualMinutes < 0) {
+    throw new RangeError("actualMinutes must be a non-negative whole number");
+  }
+  return db.transaction(async (tx) => {
+    // Row lock: two concurrent closes can't both see 'active'.
+    const [current] = await tx
+      .select({ status: sessions.status })
+      .from(sessions)
+      .where(eq(sessions.id, input.sessionId))
+      .for("update");
+    if (!current) return null;
+    if (current.status !== "active") throw new SessionNotActiveError(input.sessionId);
+
+    const [row] = await tx
+      .update(sessions)
+      .set({
+        status: "closed",
+        endedAt: sql`now()`,
+        actualMinutes: input.actualMinutes,
+        handoffDone: input.done,
+        handoffStopped: input.stopped,
+        handoffNext: input.next,
+        handoffBlockers: input.blockers,
+      })
+      .where(eq(sessions.id, input.sessionId))
+      .returning();
+    return {
+      id: row.id,
+      track_id: row.trackId,
+      status: row.status,
+      started_at: row.startedAt.toISOString(),
+      ended_at: row.endedAt!.toISOString(),
+      actual_minutes: row.actualMinutes!,
+      handoff: {
+        done: row.handoffDone,
+        stopped: row.handoffStopped,
+        next: row.handoffNext,
+        blockers: row.handoffBlockers,
+      },
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// getTrackContext — session-open assembly (SPEC §6)
+// ---------------------------------------------------------------------------
+
+/** Memories handed to the model at session open (SPEC §6: roughly 5–10). */
+export const CONTEXT_MEMORY_LIMIT = 8;
+/** How many upcoming todo items follow the in-progress ones. */
+export const CONTEXT_NEXT_TODO_COUNT = 3;
+// The week is ISO — Monday 00:00 to Sunday 23:59:59 — in APP_TIME_ZONE
+// (lib/format.ts), not UTC: a UTC week flips at 19:00 Sunday in Bogotá and
+// would count a Sunday-evening session toward next week. The budget is
+// derived, never stored, so the zone can change without a migration.
+
+export type ContextRoadmapItem = {
+  id: string;
+  title: string;
+  description: string | null;
+  status: "todo" | "in_progress";
+  position: number;
+  estimated_minutes: number;
+  topic_key: string | null;
+};
+
+/**
+ * Everything the model is told at session open. Plain JSON on purpose —
+ * strings, numbers, nulls and arrays only, no Dates — so what Phase 3
+ * serializes into the prompt is exactly this.
+ */
+export type TrackContext = {
+  track_id: string;
+  /** The instant the context was assembled for. */
+  as_of: string;
+  /** The latest closed session's handoff; null before the first one. */
+  handoff: {
+    session_id: string;
+    ended_at: string;
+    done: string | null;
+    stopped: string | null;
+    next: string | null;
+    blockers: string | null;
+  } | null;
+  roadmap: {
+    in_progress: ContextRoadmapItem[];
+    next_todo: ContextRoadmapItem[];
+  };
+  /** searchMemory in "blend" mode, capped at CONTEXT_MEMORY_LIMIT. */
+  memories: SearchResult[];
+  /** Sessions are counted in the week they started. */
+  budget: {
+    week_start: string;
+    week_end: string;
+    time_zone: string;
+    target_minutes: number;
+    actual_minutes: number;
+    /** target − actual; negative when over target. */
+    remaining_minutes: number;
+  };
+};
+
+/** Returns null for an unknown track. `now` is injectable for tests. */
+export async function getTrackContext(
+  db: Db | Tx,
+  { trackId, now = new Date() }: { trackId: string; now?: Date },
+): Promise<TrackContext | null> {
+  const [track] = await db
+    .select({ target: tracks.weeklyMinutesTarget })
+    .from(tracks)
+    .where(eq(tracks.id, trackId));
+  if (!track) return null;
+
+  const [items, [handoff], budget] = await Promise.all([
+    listRoadmapItems(db, trackId),
+    db
+      .select()
+      .from(sessions)
+      .where(and(eq(sessions.trackId, trackId), eq(sessions.status, "closed")))
+      .orderBy(desc(sessions.endedAt), desc(sessions.id))
+      .limit(1),
+    weekMinutes(db, trackId, now),
+  ]);
+
+  const toItem = (i: NonNullable<typeof items>[number]): ContextRoadmapItem => ({
+    id: i.id,
+    title: i.title,
+    description: i.description,
+    status: i.status as ContextRoadmapItem["status"],
+    position: i.position,
+    estimated_minutes: i.estimated_minutes,
+    topic_key: i.topic_key,
+  });
+  const inProgress = (items ?? []).filter((i) => i.status === "in_progress").map(toItem);
+  const nextTodo = (items ?? [])
+    .filter((i) => i.status === "todo")
+    .slice(0, CONTEXT_NEXT_TODO_COUNT)
+    .map(toItem);
+
+  // What the session is about: the current item, else the next one. With no
+  // roadmap (a habit), the query is empty and only recency answers.
+  const current = inProgress[0] ?? nextTodo[0];
+  const memoryResults = await searchMemory(db, {
+    trackId,
+    query: current?.title ?? "",
+    limit: CONTEXT_MEMORY_LIMIT,
+  });
+
+  return {
+    track_id: trackId,
+    as_of: now.toISOString(),
+    handoff: handoff
+      ? {
+          session_id: handoff.id,
+          ended_at: handoff.endedAt!.toISOString(),
+          done: handoff.handoffDone,
+          stopped: handoff.handoffStopped,
+          next: handoff.handoffNext,
+          blockers: handoff.handoffBlockers,
+        }
+      : null,
+    roadmap: { in_progress: inProgress, next_todo: nextTodo },
+    memories: memoryResults,
+    budget: {
+      week_start: budget.week_start,
+      week_end: budget.week_end,
+      time_zone: APP_TIME_ZONE,
+      target_minutes: track.target,
+      actual_minutes: budget.actual_minutes,
+      remaining_minutes: track.target - budget.actual_minutes,
+    },
+  };
+}
+
+/** The week containing `now`, and this track's worked minutes in it. */
+async function weekMinutes(db: Db | Tx, trackId: string, now: Date) {
+  // `start` is a local (zone-less) Monday 00:00; AT TIME ZONE turns it back
+  // into an instant for comparing against started_at. Half-open interval.
+  const result = await db.execute<{ week_start: string; week_end: string; actual_minutes: number }>(sql`
+    WITH w AS (
+      SELECT date_trunc('week', ${now.toISOString()}::timestamptz AT TIME ZONE ${APP_TIME_ZONE}) AS start
+    )
+    SELECT
+      to_char(w.start, 'YYYY-MM-DD') AS week_start,
+      to_char(w.start + interval '6 days', 'YYYY-MM-DD') AS week_end,
+      coalesce(sum(s.actual_minutes), 0)::int AS actual_minutes
+    FROM w
+    LEFT JOIN sessions s
+      ON s.track_id = ${trackId}
+     AND s.started_at >= (w.start AT TIME ZONE ${APP_TIME_ZONE})
+     AND s.started_at < ((w.start + interval '7 days') AT TIME ZONE ${APP_TIME_ZONE})
+    GROUP BY w.start`);
+  return result.rows[0];
 }

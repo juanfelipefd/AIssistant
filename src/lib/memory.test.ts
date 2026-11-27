@@ -5,8 +5,18 @@ import { test } from "node:test";
 import { and, eq, sql } from "drizzle-orm";
 
 import type { Tx } from "@/db";
-import { memories, topicKeys } from "@/db/schema";
-import { interleaveChannels, saveMemory, searchMemory } from "@/lib/memory";
+import { memories, sessions, topicKeys } from "@/db/schema";
+import {
+  CONTEXT_MEMORY_LIMIT,
+  CONTEXT_NEXT_TODO_COUNT,
+  getTrackContext,
+  interleaveChannels,
+  saveMemory,
+  saveSessionSummary,
+  searchMemory,
+  SessionNotActiveError,
+} from "@/lib/memory";
+import { createRoadmapItem, updateRoadmapItem } from "@/lib/roadmap";
 import { inRolledBackTransaction, insertTestTrack } from "@/lib/test-db";
 
 // ---------------------------------------------------------------------------
@@ -340,4 +350,213 @@ test("interleave alternates channels, merges duplicates, and stops at limit", ()
       ["c", ["text"], 0.1],
     ],
   );
+});
+
+// ---------------------------------------------------------------------------
+// saveSessionSummary
+// ---------------------------------------------------------------------------
+
+type SessionFixture = {
+  trackId: string;
+  startedAt: string;
+  endedAt?: string | null;
+  actualMinutes?: number | null;
+  status?: "active" | "closed";
+  handoffNext?: string;
+};
+
+async function insertSession(tx: Tx, s: SessionFixture) {
+  const [row] = await tx
+    .insert(sessions)
+    .values({
+      trackId: s.trackId,
+      startedAt: new Date(s.startedAt),
+      endedAt: s.endedAt ? new Date(s.endedAt) : null,
+      actualMinutes: s.actualMinutes ?? null,
+      status: s.status ?? "closed",
+      handoffNext: s.handoffNext ?? null,
+    })
+    .returning();
+  return row;
+}
+
+const summary = {
+  done: "Solved 7.8 problems 12 and 14",
+  stopped: "Halfway through problem 15",
+  next: "Finish 15, then the comparison test",
+  blockers: null,
+  actualMinutes: 50,
+};
+
+test("saveSessionSummary writes the handoff and closes the session", async () => {
+  await inRolledBackTransaction(async (tx) => {
+    const track = await insertTestTrack(tx, "__test__ summary close");
+    const session = await insertSession(tx, { trackId: track.id, startedAt: "2026-11-25T10:00:00Z", status: "active" });
+
+    const closed = await saveSessionSummary(tx, { sessionId: session.id, ...summary });
+
+    assert.equal(closed?.status, "closed");
+    assert.equal(closed?.handoff.next, summary.next);
+    const [row] = await tx.select().from(sessions).where(eq(sessions.id, session.id));
+    assert.equal(row.status, "closed");
+    assert.equal(row.handoffDone, summary.done);
+    assert.equal(row.handoffStopped, summary.stopped);
+    assert.equal(row.handoffNext, summary.next);
+    assert.equal(row.handoffBlockers, null);
+    assert.equal(row.actualMinutes, 50);
+    assert.ok(row.endedAt instanceof Date, "ended_at not set");
+  });
+});
+
+test("saveSessionSummary refuses a closed session and returns null for an unknown one", async () => {
+  await inRolledBackTransaction(async (tx) => {
+    const track = await insertTestTrack(tx, "__test__ summary refuse");
+    const session = await insertSession(tx, {
+      trackId: track.id,
+      startedAt: "2026-11-24T10:00:00Z",
+      endedAt: "2026-11-24T11:00:00Z",
+      actualMinutes: 60,
+      handoffNext: "original",
+    });
+    // Write-once: a closed session's handoff and minutes are never rewritten.
+    await assert.rejects(
+      saveSessionSummary(tx, { sessionId: session.id, ...summary }),
+      SessionNotActiveError,
+    );
+    const [row] = await tx.select().from(sessions).where(eq(sessions.id, session.id));
+    assert.equal(row.handoffNext, "original");
+    assert.equal(row.actualMinutes, 60);
+
+    assert.equal(await saveSessionSummary(tx, { sessionId: randomUUID(), ...summary }), null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// getTrackContext
+// ---------------------------------------------------------------------------
+
+// Wednesday 07:00 in Bogotá. The ISO week, in Bogotá time, runs Monday
+// 2026-11-23 00:00 local (05:00Z) to Sunday 2026-11-29 23:59:59 local
+// (2026-11-30 04:59:59Z).
+const NOW = new Date("2026-11-25T12:00:00Z");
+
+test("getTrackContext returns null for an unknown track", async () => {
+  await inRolledBackTransaction(async (tx) => {
+    assert.equal(await getTrackContext(tx, { trackId: randomUUID(), now: NOW }), null);
+  });
+});
+
+test("getTrackContext over the corpus", async (t) => {
+  await inRolledBackTransaction(async (tx) => {
+    const { calc, rust } = await seed(tx);
+
+    await t.test("a track with no sessions and no roadmap has a null handoff and empty roadmap", async () => {
+      const ctx = await getTrackContext(tx, { trackId: rust.id, now: NOW });
+      assert.ok(ctx);
+      assert.equal(ctx.handoff, null);
+      assert.deepEqual(ctx.roadmap, { in_progress: [], next_todo: [] });
+      assert.equal(ctx.budget.actual_minutes, 0);
+      assert.equal(ctx.budget.remaining_minutes, ctx.budget.target_minutes);
+      // With no roadmap there is nothing to search for: recency only.
+      assert.ok(ctx.memories.length > 0);
+      assert.ok(ctx.memories.every((m) => m.channels.join() === "recent"));
+    });
+
+    await t.test("the memory cap is respected", async () => {
+      const ctx = await getTrackContext(tx, { trackId: calc.id, now: NOW });
+      // calc has 12 memories, more than the cap, so the cap must bind.
+      assert.ok(CONTEXT_MEMORY_LIMIT >= 5 && CONTEXT_MEMORY_LIMIT <= 10);
+      assert.equal(ctx?.memories.length, CONTEXT_MEMORY_LIMIT);
+      for (const m of ctx!.memories) assert.equal(m.track_id, calc.id);
+    });
+
+    await t.test("roadmap: every in_progress item, then the next few todo by position", async () => {
+      const add = (title: string) => createRoadmapItem(tx, calc.id, { title, estimated_minutes: 30 });
+      const todo = [];
+      for (const title of ["t1", "t2", "t3", "t4", "t5"]) todo.push(await add(title));
+      const doing = await add("Series de potencias");
+      const done = await add("done item");
+      const skipped = await add("skipped item");
+      await updateRoadmapItem(tx, doing!.id, { status: "in_progress" });
+      await updateRoadmapItem(tx, done!.id, { status: "done" });
+      await updateRoadmapItem(tx, skipped!.id, { status: "skipped" });
+      // Move t1 behind everything: next_todo follows position, not creation.
+      await updateRoadmapItem(tx, todo[0]!.id, { position: 10_000 });
+
+      const ctx = await getTrackContext(tx, { trackId: calc.id, now: NOW });
+      assert.deepEqual(ctx?.roadmap.in_progress.map((i) => i.title), ["Series de potencias"]);
+      assert.deepEqual(
+        ctx?.roadmap.next_todo.map((i) => i.title),
+        ["t2", "t3", "t4", "t5", "t1"].slice(0, CONTEXT_NEXT_TODO_COUNT),
+      );
+      // The current item's title is what memory search looks for.
+      assert.ok(
+        ctx!.memories.some((m) => m.channels.includes("text") && m.what === "Series de potencias y radio de convergencia"),
+        "the in-progress item did not drive the text channel",
+      );
+    });
+
+    await t.test("latest handoff: newest closed session of this track only", async () => {
+      await insertSession(tx, { trackId: calc.id, startedAt: "2026-11-20T10:00:00Z", endedAt: "2026-11-20T11:00:00Z", actualMinutes: 60, handoffNext: "older" });
+      await insertSession(tx, { trackId: calc.id, startedAt: "2026-11-24T10:00:00Z", endedAt: "2026-11-24T11:00:00Z", actualMinutes: 0, handoffNext: "latest" });
+      await insertSession(tx, { trackId: rust.id, startedAt: "2026-11-25T09:00:00Z", endedAt: "2026-11-25T10:00:00Z", actualMinutes: 0, handoffNext: "other track" });
+
+      const ctx = await getTrackContext(tx, { trackId: calc.id, now: NOW });
+      assert.equal(ctx?.handoff?.next, "latest");
+      assert.equal(ctx?.handoff?.ended_at, "2026-11-24T11:00:00.000Z");
+    });
+
+    await t.test("the whole context survives a JSON round trip unchanged", async () => {
+      const ctx = await getTrackContext(tx, { trackId: calc.id, now: NOW });
+      assert.deepEqual(JSON.parse(JSON.stringify(ctx)), ctx);
+    });
+  });
+});
+
+test("budget counts only this track's sessions started inside this week", async () => {
+  await inRolledBackTransaction(async (tx) => {
+    const track = await insertTestTrack(tx, "__test__ budget"); // target 60
+    const other = await insertTestTrack(tx, "__test__ budget other");
+    const closed = (startedAt: string, actualMinutes: number, trackId = track.id) =>
+      insertSession(tx, { trackId, startedAt, endedAt: startedAt, actualMinutes });
+
+    // Times are UTC instants; comments give Bogotá local time (UTC−5).
+    await closed("2026-11-23T04:59:59Z", 45); // Sun 22nd 23:59:59, last week: excluded
+    await closed("2026-11-23T05:00:00Z", 30); // Mon 23rd 00:00, first instant: included
+    await closed("2026-11-24T18:00:00Z", 40); // Tue 24th 13:00: included
+    await closed("2026-11-30T02:00:00Z", 7); // Sun 29th 21:00 — UTC says Monday: included
+    await closed("2026-11-30T04:59:59Z", 5); // Sun 29th 23:59:59, last instant: included
+    await closed("2026-11-30T05:00:00Z", 999); // Mon 30th 00:00, next week: excluded
+    await closed("2026-11-24T18:00:00Z", 500, other.id); // other track: excluded
+
+    const { budget } = (await getTrackContext(tx, { trackId: track.id, now: NOW }))!;
+    assert.deepEqual(budget, {
+      week_start: "2026-11-23",
+      week_end: "2026-11-29",
+      time_zone: "America/Bogota",
+      target_minutes: 60,
+      actual_minutes: 82,
+      remaining_minutes: -22,
+    });
+
+    // Sunday 21:00 local is still this week, though UTC is already Monday.
+    const sundayEvening = await getTrackContext(tx, { trackId: track.id, now: new Date("2026-11-30T02:30:00Z") });
+    assert.equal(sundayEvening?.budget.week_start, "2026-11-23");
+    assert.equal(sundayEvening?.budget.actual_minutes, 82);
+
+    // From Monday 00:00 local the week has turned: only the 999.
+    const next = await getTrackContext(tx, { trackId: track.id, now: new Date("2026-11-30T05:00:00Z") });
+    assert.equal(next?.budget.week_start, "2026-11-30");
+    assert.equal(next?.budget.actual_minutes, 999);
+  });
+});
+
+test("an active session's unrecorded minutes don't break the budget", async () => {
+  await inRolledBackTransaction(async (tx) => {
+    const track = await insertTestTrack(tx, "__test__ budget active");
+    await insertSession(tx, { trackId: track.id, startedAt: "2026-11-25T10:00:00Z", status: "active" });
+    const ctx = await getTrackContext(tx, { trackId: track.id, now: NOW });
+    assert.equal(ctx?.budget.actual_minutes, 0);
+    assert.equal(ctx?.handoff, null);
+  });
 });
