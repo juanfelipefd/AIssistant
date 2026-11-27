@@ -44,3 +44,4 @@ next-env.d.ts
 # local agent tooling state
 .atl/
 .pi/
+.playwright-mcp/
